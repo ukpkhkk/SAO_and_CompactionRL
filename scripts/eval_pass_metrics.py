@@ -84,7 +84,9 @@ def _group_correctness(samples: list[Any], correct: list[bool], group_size: int)
     if groups_by_id:
         return list(groups_by_id.values())
 
-    usable = (len(correct) // group_size) * group_size if group_size > 0 else 0
+    if group_size <= 0:
+        return []
+    usable = (len(correct) // group_size) * group_size
     return [correct[i : i + group_size] for i in range(0, usable, group_size)]
 
 
@@ -93,6 +95,11 @@ def log_eval_metrics(rollout_id, args, data, extra_metrics):
 
     log_dict = dict(extra_metrics or {})
     per_dataset_records: dict[str, list[dict[str, Any]]] = {}
+    dataset_group_sizes = {
+        dataset.name: dataset.n_samples_per_eval_prompt
+        for dataset in getattr(args, "eval_datasets", None) or []
+        if dataset.n_samples_per_eval_prompt is not None
+    }
 
     for dataset_name, info in data.items():
         rewards = [float(x) for x in info["rewards"]]
@@ -107,21 +114,18 @@ def log_eval_metrics(rollout_id, args, data, extra_metrics):
             truncated = info["truncated"]
             log_dict[f"eval/{dataset_name}-truncated_ratio"] = sum(truncated) / len(truncated) if truncated else 0.0
 
-        group_size = int(args.n_samples_per_eval_prompt)
+        group_size = int(dataset_group_sizes.get(dataset_name, args.n_samples_per_eval_prompt))
         grouped = _group_correctness(samples, correct, group_size)
-        counts = [sum(group) for group in grouped]
+        sizes = [len(group) for group in grouped]
 
-        accuracy = sum(correct) / len(correct) if correct else 0.0
-        pass_at_1 = float(np.mean([_pass_at_k(len(group), c, 1) for group, c in zip(grouped, counts, strict=False)])) if counts else 0.0
-        pass_at_5 = (
-            float(np.mean([_pass_at_k(len(group), c, min(5, len(group))) for group, c in zip(grouped, counts, strict=False)]))
-            if counts
-            else 0.0
+        log_dict[f"eval/{dataset_name}/accuracy"] = sum(correct) / len(correct) if correct else 0.0
+        log_dict[f"eval/{dataset_name}/pass@1"] = (
+            float(np.mean([_pass_at_k(len(group), sum(group), 1) for group in grouped])) if grouped else 0.0
         )
-
-        log_dict[f"eval/{dataset_name}/accuracy"] = accuracy
-        log_dict[f"eval/{dataset_name}/pass@1"] = pass_at_1
-        log_dict[f"eval/{dataset_name}/pass@5"] = pass_at_5
+        # Grouping without IDs can leave a partial tail outside the prompt averages.
+        if sizes and min(sizes) >= 5 and sum(sizes) == len(correct):
+            estimates = [_pass_at_k(len(group), sum(group), 5) for group in grouped]
+            log_dict[f"eval/{dataset_name}/pass@5"] = float(np.mean(estimates))
         log_dict[f"eval/{dataset_name}/num_prompts"] = len(grouped)
         log_dict[f"eval/{dataset_name}/num_samples"] = len(correct)
 
