@@ -474,6 +474,7 @@ def single_sequence_gae_with_skip_obs(
     mask: torch.Tensor,
     gamma: float,
     lambd: float,
+    terminal_reward: float | None = None,
 ):
     """
     跳过观测token的GAE计算。
@@ -491,6 +492,12 @@ def single_sequence_gae_with_skip_obs(
 
     # 只对动作token计算
     action_rewards = rewards[action_indices]
+    if terminal_reward is not None:
+        # Only the sequence reward follows the last action. Token-level rewards stay in place.
+        action_rewards[-1] += terminal_reward
+        # Match the original add-before-cast order for lower-precision critics.
+        dtype = values.dtype
+        action_rewards = action_rewards.to(dtype)
     action_values = values[action_indices]
     
     # 计算动作token之间的间隔（用于跳过观测token）
@@ -570,7 +577,8 @@ def get_advantages_and_returns_batch(
     chunked: bool = True,
     enable_length_adaptive: bool = False,
     adaptive_alpha: float = 0.1,  
-    skip_observation=False # for SAO
+    skip_observation=False,  # for SAO
+    terminal_rewards: list[float] | None = None,
 ):
     """
     Batched GAE with CP support.
@@ -607,7 +615,8 @@ def get_advantages_and_returns_batch(
             ):
                 full_v = all_gather_with_cp(v, total_len, resp_len)
                 full_r = all_gather_with_cp(r, total_len, resp_len)
-                full_m = all_gather_with_cp(m, total_len, resp_len)
+                # PPO supplies the complete response mask on every rank with its terminal reward.
+                full_m = m if terminal_rewards is not None else all_gather_with_cp(m, total_len, resp_len)
                 full_values_list.append(full_v)
                 full_rewards_list.append(full_r)
                 full_masks_list.append(full_m)
@@ -651,7 +660,11 @@ def get_advantages_and_returns_batch(
                 mask = full_masks[i, :L]
 
                 if skip_observation:
-                    adv, ret = single_sequence_gae_with_skip_obs(rew, val, mask, gamma, lam)
+                    terminal_reward = None
+                    if terminal_rewards is not None:
+                        terminal_reward = terminal_rewards[i]
+                        rew = full_rewards_list[i][:L]
+                    adv, ret = single_sequence_gae_with_skip_obs(rew, val, mask, gamma, lam, terminal_reward)
                 else:
                     adv, ret = single_sequence_gae(rew, val, gamma, lam)
                 full_advantages[i, :L] = adv
@@ -717,6 +730,7 @@ def get_compaction_advantages_and_returns_batch(
     enable_length_adaptive: bool = False,
     adaptive_alpha: float = 1.5,
     skip_observation=False,
+    terminal_rewards: list[float] | None = None,
 ):
     """Compute CompactionRL segment-local GAE with cross-segment correction."""
     advantages, _ = get_advantages_and_returns_batch(
@@ -731,6 +745,7 @@ def get_compaction_advantages_and_returns_batch(
         enable_length_adaptive=enable_length_adaptive,
         adaptive_alpha=adaptive_alpha,
         skip_observation=skip_observation,
+        terminal_rewards=terminal_rewards,
     )
 
     corrected_advantages = []
