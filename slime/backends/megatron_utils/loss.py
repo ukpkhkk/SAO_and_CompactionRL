@@ -856,6 +856,8 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
         rewards = []
         kl_coef = -args.kl_coef
         cp_rank = mpu.get_context_parallel_rank()
+        # Skip-observation GAE selects actions after gathering the full response.
+        terminal_rewards = [] if args.enable_length_adaptive and args.skip_observation_gae else None
         is_compaction_batch = bool(
             getattr(args, "enable_compaction_rl", False)
             and metadata
@@ -879,7 +881,9 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
                 compaction_meta = metadata[idx].get("compaction", {}) if isinstance(metadata[idx], dict) else {}
                 if not compaction_meta.get("is_final_answer_segment", False):
                     final_reward = 0.0
-            if cp_rank == 0:
+            if terminal_rewards is not None:
+                terminal_rewards.append(final_reward)
+            elif cp_rank == 0:
                 k[-1] += final_reward
             rewards.append(k)
         
@@ -906,11 +910,23 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
                 enable_length_adaptive=args.enable_length_adaptive,
                 adaptive_alpha=args.adaptive_alpha,
                 skip_observation=args.skip_observation_gae,
+                terminal_rewards=terminal_rewards,
             )
         else:
-            advantages, returns = get_advantages_and_returns_batch(loss_masks,
-                total_lengths, response_lengths, values, rewards, args.gamma, args.lambd, chunked=chunked, enable_length_adaptive=args.enable_length_adaptive,
-            adaptive_alpha=args.adaptive_alpha, skip_observation=args.skip_observation_gae)
+            advantages, returns = get_advantages_and_returns_batch(
+                loss_masks, total_lengths, response_lengths, values, rewards, args.gamma, args.lambd,
+                chunked=chunked,
+                enable_length_adaptive=args.enable_length_adaptive,
+                adaptive_alpha=args.adaptive_alpha,
+                skip_observation=args.skip_observation_gae,
+                terminal_rewards=terminal_rewards,
+            )
+
+        # kl aliases the token buffers. Preserve its old contents only after GAE has consumed them.
+        if terminal_rewards is not None and cp_rank == 0:
+            for k, score in zip(kl, terminal_rewards, strict=False):
+                if k.numel():
+                    k[-1] += score
 
     elif args.advantage_estimator == "reinforce_plus_plus":
         rewards = torch.tensor(rewards, dtype=torch.float32, device=kl[0].device)
